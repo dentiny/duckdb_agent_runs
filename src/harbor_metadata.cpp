@@ -1,10 +1,12 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 #include "schema_migration.hpp"
 #include "mbedtls_wrapper.hpp"
@@ -101,16 +103,20 @@ vector<string> FindTrajectories(FileSystem &fs, const string &source) {
 //! Read one trial's metadata and ATIF summary on its own connection using DuckDB's task scheduler.
 class ReadTrialTask : public BaseExecutorTask {
 public:
-	ReadTrialTask(TaskExecutor &executor, ClientContext &context, string directory, string relative,
+	ReadTrialTask(TaskExecutor &executor, ClientContext &context, Identifier catalog, string directory, string relative,
 	              string trajectory_path, const string &summary_sql, RunRecord &trial)
-	    : BaseExecutorTask(executor), db(*context.db), config(context.config), directory(std::move(directory)),
-	      relative(std::move(relative)), trajectory_path(std::move(trajectory_path)), summary_sql(summary_sql),
-	      trial(trial) {
+	    : BaseExecutorTask(executor), db(*context.db), config(context.config), catalog(std::move(catalog)),
+	      directory(std::move(directory)), relative(std::move(relative)), trajectory_path(std::move(trajectory_path)),
+	      summary_sql(summary_sql), trial(trial) {
 	}
 
 	void ExecuteTask() override {
 		Connection connection(db);
 		connection.context->config = config;
+		if (!catalog.empty()) {
+			auto use_result = connection.Query(StringUtil::Format("USE %s", SQLIdentifier::ToString(catalog)));
+			use_result->ThrowIfError();
+		}
 		auto &context = *connection.context;
 		auto &fs = FileSystem::GetFileSystem(context);
 		auto record = ReadMetadataRecord(context, fs, directory, Provenance(fs, trajectory_path), "trial");
@@ -133,6 +139,7 @@ public:
 private:
 	DatabaseInstance &db;
 	const ClientConfig &config;
+	Identifier catalog;
 	string directory;
 	string relative;
 	string trajectory_path;
@@ -164,6 +171,7 @@ RunMetadata ReadHarborRun(ClientContext &context, const RunOptions &options) {
 	if (!trajectories.empty() && options.trajectory_destination.empty()) {
 		throw InvalidInputException("trajectory_destination is required to populate trials.dataset_uri");
 	}
+	const auto target_catalog = DatabaseManager::GetDefaultDatabase(context);
 	const auto summary_sql =
 	    StringUtil::Format("SELECT %s(?::VARIANT)", GetAgentRunsName(context, "atif_metadata").ToString());
 	metadata.trials.resize(trajectories.size());
@@ -180,8 +188,9 @@ RunMetadata ReadHarborRun(ClientContext &context, const RunOptions &options) {
 			throw InvalidInputException("trajectory.json must be inside a Trial directory: %s", trajectories[i]);
 		}
 		auto relative = directory_path.substr(source.size() + 1);
-		tasks.emplace_back(make_uniq<ReadTrialTask>(executor, context, std::move(directory_path), std::move(relative),
-		                                            trajectories[i], summary_sql, metadata.trials[i]));
+		tasks.emplace_back(make_uniq<ReadTrialTask>(executor, context, target_catalog, std::move(directory_path),
+		                                            std::move(relative), trajectories[i], summary_sql,
+		                                            metadata.trials[i]));
 	}
 	executor.ScheduleTasks(std::move(tasks));
 	executor.WorkOnTasks();

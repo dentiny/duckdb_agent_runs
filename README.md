@@ -87,12 +87,24 @@ it does not copy other job files, logs, or artifacts.
 `LOAD agent_runs` creates the fixed `agent_runs` schema and its jobs/trials tables
 in the default DuckDB database on first load. On later loads, it compares the
 recorded version with the available numbered SQL migrations and applies only
-newer versions. No separate migration command is needed. The version and the
-SQL that was applied are stored in `agent_runs.schema_migrations`:
+newer versions. The version and the SQL that was applied are stored in
+`agent_runs.schema_migrations`:
 
 ```sql
 SELECT version FROM agent_runs.schema_migrations ORDER BY version;
 ```
+
+To target an `ATTACH`ed database instead of the startup default catalog, select it
+with `USE` and run `migrate_agent_runs_schema()` (or pass `catalog := '<name>'`):
+
+```sql
+ATTACH 'agent_runs.duckdb' AS objdb;
+USE objdb;
+CALL migrate_agent_runs_schema();
+```
+
+`ingest_agent_run` writes to the session's active catalog (`USE <catalog>`),
+falling back to the default database when no `USE` has been executed.
 
 The tables and migration history persist together in a file-backed DuckDB
 database; Lance datasets remain at their external destinations. Migration SQL

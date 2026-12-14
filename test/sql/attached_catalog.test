@@ -1,0 +1,83 @@
+# name: test/sql/attached_catalog.test
+# description: Migrate and ingest into an attached catalog selected via USE
+# group: [sql]
+
+require agent_runs
+
+statement ok
+ATTACH '{TEST_DIR}/attached.db' AS objdb;
+
+statement ok
+USE objdb;
+
+query TI
+CALL migrate_agent_runs_schema();
+----
+objdb	1
+
+# Re-running migration is idempotent.
+query TI
+CALL migrate_agent_runs_schema(catalog := 'objdb');
+----
+objdb	1
+
+statement error
+CALL migrate_agent_runs_schema(catalog := '');
+----
+catalog must not be empty
+
+statement error
+CALL migrate_agent_runs_schema(catalog := NULL);
+----
+catalog must not be NULL
+
+# Ingesting while USE objdb is active writes to objdb.agent_runs, not memory.agent_runs.
+query TTI
+CALL ingest_agent_run('testdata/harbor/job',
+    trajectory_destination := '{TEST_DIR}/attached-datasets');
+----
+00000000-0000-0000-0000-000000000001	completed-job	1
+
+query IIII
+SELECT (SELECT count(*) FROM objdb.agent_runs.jobs),
+       (SELECT count(*) FROM objdb.agent_runs.trials),
+       (SELECT count(*) FROM memory.agent_runs.jobs),
+       (SELECT count(*) FROM memory.agent_runs.trials);
+----
+1	1	0	0
+
+# Transaction rollback on attached catalog rolls back metadata and cleans up datasets.
+statement ok
+BEGIN;
+
+query TTI
+CALL ingest_agent_run('testdata/harbor/job',
+    trajectory_destination := '{TEST_DIR}/attached-rolled-back');
+----
+00000000-0000-0000-0000-000000000001	completed-job	1
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM objdb.agent_runs.jobs),
+       (SELECT count(*) FROM objdb.agent_runs.trials);
+----
+1	1
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/attached-rolled-back/**/*');
+----
+0
+
+# Data persists in attached.db across restart.
+restart
+
+statement ok
+ATTACH '{TEST_DIR}/attached.db' AS objdb;
+
+query II
+SELECT (SELECT count(*) FROM objdb.agent_runs.jobs),
+       (SELECT count(*) FROM objdb.agent_runs.trials);
+----
+1	1

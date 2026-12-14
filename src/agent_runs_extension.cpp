@@ -11,6 +11,7 @@ void LoadInternal(ExtensionLoader &loader) {
 	DuckDB db(loader.GetDatabaseInstance());
 	db.LoadStaticExtension<LanceConversionExtension>();
 	MigrateAgentRunsSchema(loader.GetDatabaseInstance());
+	RegisterSchemaMigration(loader);
 	RegisterRunIngest(loader);
 	loader.SetDescription(
 	    "Import ATIF trajectories into Lance and ingest job/trial metadata into a versioned catalog.");
