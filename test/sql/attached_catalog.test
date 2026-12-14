@@ -51,10 +51,10 @@ statement ok
 BEGIN;
 
 query TTI
-CALL ingest_agent_run('testdata/harbor/job',
+CALL ingest_agent_run('testdata/harbor/container-job',
     trajectory_destination := '{TEST_DIR}/attached-rolled-back');
 ----
-00000000-0000-0000-0000-000000000001	completed-job	1
+00000000-0000-0000-0000-000000000003	container-job	1
 
 statement ok
 ROLLBACK;
@@ -71,6 +71,9 @@ SELECT count(*) FROM glob('{TEST_DIR}/attached-rolled-back/**/*');
 0
 
 # Data persists in attached.db across restart.
+statement ok
+USE memory;
+
 restart
 
 statement ok

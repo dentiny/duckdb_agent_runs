@@ -103,21 +103,18 @@ SELECT (SELECT count(*) FROM agent_runs.jobs), (SELECT count(*) FROM agent_runs.
 ----
 1	1
 
-# Changing a caller's catalog/schema must not redirect metadata writes.
+# Changing a caller's schema within the active catalog must not redirect metadata writes.
 statement ok
-ATTACH ':memory:' AS unrelated;
+CREATE SCHEMA unrelated_schema;
 
 statement ok
-CREATE SCHEMA unrelated.agent_runs;
+CREATE TABLE unrelated_schema.jobs (sentinel INTEGER);
 
 statement ok
-CREATE TABLE unrelated.agent_runs.jobs (sentinel INTEGER);
-
-statement ok
-CREATE TABLE unrelated.agent_runs.trials (sentinel INTEGER);
+CREATE TABLE unrelated_schema.trials (sentinel INTEGER);
 
 statement ok diverted
-USE unrelated.agent_runs;
+USE unrelated_schema;
 
 query TTI diverted
 CALL ingest_agent_run('testdata/harbor/container-job',
@@ -140,6 +137,32 @@ query II
 SELECT (SELECT count(*) FROM agent_runs.jobs), (SELECT count(*) FROM agent_runs.trials);
 ----
 3	2
+
+query II
+SELECT (SELECT count(*) FROM unrelated_schema.jobs), (SELECT count(*) FROM unrelated_schema.trials);
+----
+0	0
+
+# Switching to an unmigrated attached catalog targets that catalog and fails instead of writing to memory.
+statement ok
+ATTACH ':memory:' AS unrelated;
+
+statement ok
+CREATE SCHEMA unrelated.agent_runs;
+
+statement ok
+CREATE TABLE unrelated.agent_runs.jobs (sentinel INTEGER);
+
+statement ok
+CREATE TABLE unrelated.agent_runs.trials (sentinel INTEGER);
+
+statement ok diverted
+USE unrelated.agent_runs;
+
+statement error diverted
+CALL ingest_agent_run('testdata/harbor/empty-job');
+----
+Type with name job_config does not exist
 
 query II
 SELECT (SELECT count(*) FROM unrelated.agent_runs.jobs), (SELECT count(*) FROM unrelated.agent_runs.trials);
