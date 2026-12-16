@@ -1,6 +1,6 @@
 # Tests
 
-Run `make release` and `make test`. The main suite uses native DuckDB SQLLogicTests.
+Run `make release` and `make test`. All tests are native DuckDB SQLLogicTests.
 Inputs in `testdata/harbor/` are static fixtures owned by this repository.
 Metadata tests initialize the ml-infra-derived `agent_runs` schema with
 `LOAD agent_runs` and cover nested types, precise VARIANT values,
@@ -21,7 +21,3 @@ instead of skipping tests.
 Writing and verification use separate databases because the two extensions
 register the same COPY format. The test writes datasets only through the
 `agent_runs` API.
-
-For remote media, run `python3 test/remote_media.py` with the release
-extension, a matching DuckDB CLI on PATH and `httpfs` installed. This optional
-test serves S3 and HTTP fixtures on loopback and uses dummy credentials.
