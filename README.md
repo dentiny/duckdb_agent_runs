@@ -33,8 +33,11 @@ my-job/
 ```
 
 Media files are needed only when the trajectory references them. ATIF media
-paths are relative to `trajectory.json`; ingestion embeds their bytes in the
-Lance dataset.
+paths resolve relative to `trajectory.json`. For a local trajectory referencing
+S3 or HTTP(S) media, run `LOAD httpfs;` and configure DuckDB secrets scoped to
+the media URLs before ingestion. Remote trajectories can reference media on
+the same origin or inline data. Ingestion embeds the bytes in Lance and keeps
+the original references in `raw_json`.
 
 Open a file-backed DuckDB database if you want to keep the metadata between
 sessions. Loading the extension creates or updates its tables in that database.
