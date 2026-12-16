@@ -4,6 +4,19 @@
 
 require agent_runs
 
+# The SQL reader and ingestion use the same media layer. A reordered
+# projection must keep both the source document and nested payloads intact.
+query III
+SELECT t.raw_json = doc.content,
+       t.steps[1].message[2].source.path = image.content,
+       t.steps[2].observation.results[1].content[3].source.path = audio.content
+FROM read_atif('testdata/harbor/job/task__abc/agent/trajectory.json') t,
+     read_text('testdata/harbor/job/task__abc/agent/trajectory.json') doc,
+     read_blob('testdata/harbor/job/task__abc/agent/atif-image.png') image,
+     read_blob('testdata/harbor/job/task__abc/agent/atif-audio.wav') audio;
+----
+true	true	true
+
 query TTI
 CALL ingest_agent_run('testdata/harbor/job',
     trajectory_destination := '{TEST_DIR}/datasets');
