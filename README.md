@@ -7,10 +7,11 @@ trial's trajectory goes to the storage location you choose. You can filter and
 join runs in SQL, then follow a trial's `dataset_uri` to its trajectory without
 manually parsing job directories or copying media into the database.
 
-The extension reads Harbor job/trial metadata and converts ATIF (Agent
-Trajectory Interchange Format) trajectories into Lance. ATIF can reference
-images and audio alongside text, so the resulting datasets preserve multimodal
-trial data.
+`ingest_agent_run` and `read_atif` share the
+[Open Arrow Access](https://github.com/dentiny/open-arrow-access) ATIF reader
+through `duckdb_lance_conversion`. It decodes trajectories and embeds images
+and audio. DuckDB manages filesystem credentials and Harbor metadata, and
+the Lance writer stores the media as Blob V2.
 
 ## Ingest a Harbor job
 
@@ -33,8 +34,12 @@ my-job/
 ```
 
 Media files are needed only when the trajectory references them. ATIF media
-paths are relative to `trajectory.json`; ingestion embeds their bytes in the
-Lance dataset.
+paths resolve relative to `trajectory.json`. For remote media in a local trajectory,
+load the matching DuckDB filesystem extension (e.g. `httpfs` for S3, GCS or
+HTTP(S), `azure` for Azure) and configure secrets scoped to the media URLs.
+Remote trajectories can reference media on
+the same origin or inline data. Ingestion embeds the bytes in Lance and keeps
+the original references in `raw_json`.
 
 Open a file-backed DuckDB database if you want to keep the metadata between
 sessions. Loading the extension creates or updates its tables in that database.
