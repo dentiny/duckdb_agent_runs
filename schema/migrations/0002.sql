@@ -146,3 +146,60 @@ FROM (
     FROM query_table(relation)
 ) AS j
 LEFT JOIN trial_stats ts ON ts.job_id = j.job_id;
+
+-- Drop unused / low-cardinality expression ART indexes created in 0001.sql.
+-- Most are unreachable because summaries wrap these fields in coalesce(..., trajectory.*)
+-- or coalesce(result.started_at, ts.started_at), while low-cardinality VARCHAR ART indexes
+-- exceed DuckDB's index_scan_max_count threshold and fall back to full scans.
+-- Keeping them amplifies filtered reads (unconditional BindIndexes) and commit/write costs
+-- (LocalStorage discards local ARTs and re-scans wide config/result STRUCTs for
+-- trials_agent_name_idx). Primary key (job_id, trial_id) and foreign key (trials.job_id)
+-- ART indexes are preserved.
+DROP INDEX IF EXISTS agent_runs.jobs_started_at_idx;
+DROP INDEX IF EXISTS agent_runs.trials_task_name_idx;
+DROP INDEX IF EXISTS agent_runs.trials_agent_name_idx;
+DROP INDEX IF EXISTS agent_runs.trials_model_name_idx;
+DROP INDEX IF EXISTS agent_runs.trials_started_at_idx;
+DROP INDEX IF EXISTS agent_runs.trials_source_idx;
+DROP INDEX IF EXISTS agent_runs.trials_model_provider_idx;
+
+-- Avoid RE2 regex overhead in split_model_name by slicing on strpos('/', ...).
+CREATE OR REPLACE MACRO agent_runs.split_model_name(model) AS
+    CASE WHEN strpos(model, '/') > 1 AND length(split_part(model, '/', 2)) > 0
+         THEN {'provider': split_part(model, '/', 1), 'name': substr(model, strpos(model, '/') + 1)}
+         ELSE {'provider': NULL::VARCHAR, 'name': model} END;
+
+-- Compute split_model_name(model) and list_min(step_times) once per document.
+CREATE OR REPLACE MACRO agent_runs.atif_metadata(document) AS (
+    WITH fields AS (
+        SELECT
+            nullif(trim(try_cast((document).agent.name AS VARCHAR)), '') AS agent,
+            agent_runs.split_model_name(
+                nullif(trim(try_cast((document).agent.model_name AS VARCHAR)), '')
+            ) AS split_model,
+            try(to_timestamp(try_cast((document).extra.hark_trajectory_meta.started_at AS DOUBLE))) AS started,
+            try(to_timestamp(try_cast((document).extra.hark_trajectory_meta.completed_at AS DOUBLE))) AS finished,
+            list_transform(try_cast((document).steps AS VARIANT[]), lambda s: try_cast(s."timestamp" AS TIMESTAMPTZ)) AS step_times,
+            try_cast((document).final_metrics.total_prompt_tokens AS BIGINT) AS n_input,
+            try_cast((document).final_metrics.total_cached_tokens AS BIGINT) AS n_cache,
+            try_cast((document).final_metrics.total_completion_tokens AS BIGINT) AS n_output,
+            try_cast((document).final_metrics.total_cost_usd AS DOUBLE) AS cost
+    ), bounds AS (
+        SELECT *,
+            list_min(step_times) AS min_step_time,
+            list_max(step_times) AS max_step_time
+        FROM fields
+    )
+    SELECT {
+        'agent_name': agent,
+        'model_provider': split_model.provider,
+        'model_name': split_model.name,
+        'started_at': coalesce(started, min_step_time),
+        'finished_at': coalesce(finished, max_step_time),
+        'time_source': CASE WHEN started IS NOT NULL OR finished IS NOT NULL THEN 'hark_trajectory_meta' WHEN min_step_time IS NOT NULL THEN 'step_timestamps' END,
+        'n_input_tokens': CASE WHEN n_input >= 0 THEN n_input END,
+        'n_cache_tokens': CASE WHEN n_cache >= 0 THEN n_cache END,
+        'n_output_tokens': CASE WHEN n_output >= 0 THEN n_output END,
+        'cost_usd': CASE WHEN cost >= 0 AND isfinite(cost) THEN cost END
+    }::agent_runs.trajectory_metadata FROM bounds
+);
