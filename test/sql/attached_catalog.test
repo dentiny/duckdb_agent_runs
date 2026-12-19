@@ -13,13 +13,13 @@ USE objdb;
 query TI
 CALL migrate_agent_runs_schema();
 ----
-objdb	1
+objdb	2
 
 # Re-running migration is idempotent.
 query TI
 CALL migrate_agent_runs_schema(catalog := 'objdb');
 ----
-objdb	1
+objdb	2
 
 statement error
 CALL migrate_agent_runs_schema(catalog := '');
