@@ -11,6 +11,7 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/task_executor.hpp"
@@ -18,10 +19,15 @@
 #include "run_ingest.hpp"
 #include "schema_migration.hpp"
 
+#include <atomic>
 #include <string_view>
 
 namespace duckdb {
 namespace {
+
+idx_t WorkerCount(DatabaseInstance &db, idx_t item_count) {
+	return MaxValue<idx_t>(1, MinValue<idx_t>(item_count, MaxValue<idx_t>(1, db.NumberOfThreads())));
+}
 
 constexpr std::string_view JOBS_TABLE_NAME = "jobs";
 constexpr std::string_view TRIALS_TABLE_NAME = "trials";
@@ -34,6 +40,37 @@ struct RunBindData : TableFunctionData {
 
 struct RunState : GlobalTableFunctionState {
 	bool done = false;
+};
+
+//! Delete newly written datasets concurrently on rollback using one connection per worker.
+class DeleteDatasetsWorkerTask : public BaseExecutorTask {
+public:
+	DeleteDatasetsWorkerTask(TaskExecutor &executor, DatabaseInstance &db, const ClientConfig &config,
+	                         const vector<string> &uris, std::atomic<idx_t> &next_index)
+	    : BaseExecutorTask(executor), db(db), config(config), uris(uris), next_index(next_index) {
+	}
+
+	void ExecuteTask() override {
+		Connection connection(db);
+		connection.context->config = config;
+		while (true) {
+			auto index = next_index.fetch_add(1, std::memory_order_relaxed);
+			if (index >= uris.size()) {
+				break;
+			}
+			DeleteLanceDataset(*connection.context, uris[index]);
+		}
+	}
+
+	string TaskType() const override {
+		return "DeleteDatasetsWorkerTask";
+	}
+
+private:
+	DatabaseInstance &db;
+	const ClientConfig &config;
+	const vector<string> &uris;
+	std::atomic<idx_t> &next_index;
 };
 
 //! Keep new trial datasets only if the transaction that inserted their metadata commits.
@@ -51,9 +88,24 @@ public:
 	void TransactionRollback(MetaTransaction &, ClientContext &context) override {
 		auto pending = std::move(uris);
 		uris.clear();
-		for (const auto &uri : pending) {
-			DeleteLanceDataset(context, uri);
+		if (pending.empty()) {
+			return;
 		}
+		if (pending.size() == 1) {
+			DeleteLanceDataset(context, pending[0]);
+			return;
+		}
+		const auto workers = WorkerCount(*context.db, pending.size());
+		std::atomic<idx_t> next_index {0};
+		TaskExecutor executor(context);
+		vector<unique_ptr<BaseExecutorTask>> tasks;
+		tasks.reserve(workers);
+		for (idx_t w = 0; w < workers; w++) {
+			tasks.emplace_back(
+			    make_uniq<DeleteDatasetsWorkerTask>(executor, *context.db, context.config, pending, next_index));
+		}
+		executor.ScheduleTasks(std::move(tasks));
+		executor.WorkOnTasks();
 	}
 
 private:
@@ -67,58 +119,87 @@ void RequireNewDataset(ClientContext &context, const string &uri) {
 	}
 }
 
-//! Check one destination on its own connection, so remote existence checks run concurrently.
-class RequireNewDatasetTask : public BaseExecutorTask {
+//! Reuse one connection per worker across destination existence checks.
+class RequireNewDatasetsWorkerTask : public BaseExecutorTask {
 public:
-	RequireNewDatasetTask(TaskExecutor &executor, DatabaseInstance &db, const ClientConfig &config, string uri)
-	    : BaseExecutorTask(executor), db(db), config(config), uri(std::move(uri)) {
+	RequireNewDatasetsWorkerTask(TaskExecutor &executor, DatabaseInstance &db, const ClientConfig &config,
+	                             const vector<string> &uris, std::atomic<idx_t> &next_index, std::atomic<bool> &failed)
+	    : BaseExecutorTask(executor), db(db), config(config), uris(uris), next_index(next_index), failed(failed) {
 	}
 
 	void ExecuteTask() override {
 		Connection connection(db);
 		connection.context->config = config;
-		RequireNewDataset(*connection.context, uri);
+		try {
+			while (!failed.load(std::memory_order_relaxed)) {
+				auto index = next_index.fetch_add(1, std::memory_order_relaxed);
+				if (index >= uris.size()) {
+					break;
+				}
+				RequireNewDataset(*connection.context, uris[index]);
+			}
+		} catch (...) {
+			failed.store(true, std::memory_order_relaxed);
+			throw;
+		}
 	}
 
 	string TaskType() const override {
-		return "RequireNewDatasetTask";
+		return "RequireNewDatasetsWorkerTask";
 	}
 
 private:
 	DatabaseInstance &db;
 	const ClientConfig &config;
-	string uri;
+	const vector<string> &uris;
+	std::atomic<idx_t> &next_index;
+	std::atomic<bool> &failed;
 };
 
-//! Execute one trial conversion on its own connection using DuckDB's task scheduler.
-class ConvertTrialTask : public BaseExecutorTask {
+//! Reuse one connection per worker across trial trajectory conversions.
+class ConvertTrialsWorkerTask : public BaseExecutorTask {
 public:
-	ConvertTrialTask(TaskExecutor &executor, DatabaseInstance &db, const ClientConfig &config, string source,
-	                 string destination)
-	    : BaseExecutorTask(executor), db(db), config(config), source(std::move(source)),
-	      destination(std::move(destination)) {
+	ConvertTrialsWorkerTask(TaskExecutor &executor, DatabaseInstance &db, const ClientConfig &config,
+	                        const vector<RunRecord> &trials, const vector<string> &dataset_uris,
+	                        std::atomic<idx_t> &next_index, std::atomic<bool> &failed)
+	    : BaseExecutorTask(executor), db(db), config(config), trials(trials), dataset_uris(dataset_uris),
+	      next_index(next_index), failed(failed) {
 	}
 
 	void ExecuteTask() override {
 		Connection connection(db);
 		connection.context->config = config;
-		auto sql = StringUtil::Format("COPY (SELECT * FROM read_atif(%s)) TO %s "
-		                              "(FORMAT LANCE, STORAGE_VERSION '2.2', COLUMN_COMPRESSION {"
-		                              "'steps.message.text': 'lz4', 'steps.observation.results.content.text': 'lz4'})",
-		                              SQLString::ToString(source), SQLString::ToString(destination));
-		auto result = connection.Query(sql);
-		result->ThrowIfError();
+		try {
+			while (!failed.load(std::memory_order_relaxed)) {
+				auto index = next_index.fetch_add(1, std::memory_order_relaxed);
+				if (index >= trials.size()) {
+					break;
+				}
+				auto sql = StringUtil::Format(
+				    "COPY (SELECT * FROM read_atif(%s)) TO %s "
+				    "(FORMAT LANCE, STORAGE_VERSION '2.2', COLUMN_COMPRESSION {"
+				    "'steps.message.text': 'lz4', 'steps.observation.results.content.text': 'lz4'})",
+				    SQLString::ToString(trials[index].trajectory_path), SQLString::ToString(dataset_uris[index]));
+				auto result = connection.Query(sql);
+				result->ThrowIfError();
+			}
+		} catch (...) {
+			failed.store(true, std::memory_order_relaxed);
+			throw;
+		}
 	}
 
 	string TaskType() const override {
-		return "ConvertTrialTask";
+		return "ConvertTrialsWorkerTask";
 	}
 
 private:
 	DatabaseInstance &db;
 	const ClientConfig &config;
-	string source;
-	string destination;
+	const vector<RunRecord> &trials;
+	const vector<string> &dataset_uris;
+	std::atomic<idx_t> &next_index;
+	std::atomic<bool> &failed;
 };
 
 //! Look up the existing schema type, including its nested config/result fields.
@@ -241,21 +322,30 @@ void ConvertTrialTrajectories(ClientContext &context, const RunMetadata &metadat
 	if (!context.TryGetCurrentSetting(Identifier(FAILURE_CLEANUP_SETTING), cleanup_value)) {
 		throw InternalException("Missing agent_runs_failure_cleanup setting");
 	}
+	const auto workers = WorkerCount(*context.db, dataset_uris.size());
 	if (cleanup_value.GetValue<bool>()) {
 		// Every destination is checked before any is registered, so cleanup never removes a preexisting dataset.
+		std::atomic<idx_t> next_index {0};
+		std::atomic<bool> failed {false};
 		TaskExecutor checks(context);
-		for (const auto &uri : dataset_uris) {
-			checks.ScheduleTask(make_uniq<RequireNewDatasetTask>(checks, *context.db, context.config, uri));
+		vector<unique_ptr<BaseExecutorTask>> check_tasks;
+		check_tasks.reserve(workers);
+		for (idx_t w = 0; w < workers; w++) {
+			check_tasks.emplace_back(make_uniq<RequireNewDatasetsWorkerTask>(checks, *context.db, context.config,
+			                                                                 dataset_uris, next_index, failed));
 		}
+		checks.ScheduleTasks(std::move(check_tasks));
 		checks.WorkOnTasks();
 		context.registered_state->GetOrCreate<PendingDatasets>(string(PENDING_DATASETS_STATE))->Add(dataset_uris);
 	}
+	std::atomic<idx_t> next_index {0};
+	std::atomic<bool> failed {false};
 	TaskExecutor executor(context);
 	vector<unique_ptr<BaseExecutorTask>> tasks;
-	tasks.reserve(metadata.trials.size());
-	for (idx_t i = 0; i < metadata.trials.size(); i++) {
-		tasks.emplace_back(make_uniq<ConvertTrialTask>(executor, *context.db, context.config,
-		                                               metadata.trials[i].trajectory_path, dataset_uris[i]));
+	tasks.reserve(workers);
+	for (idx_t w = 0; w < workers; w++) {
+		tasks.emplace_back(make_uniq<ConvertTrialsWorkerTask>(executor, *context.db, context.config, metadata.trials,
+		                                                      dataset_uris, next_index, failed));
 	}
 	// On error, the executor drains running tasks before the transaction rollback deletes their outputs.
 	executor.ScheduleTasks(std::move(tasks));
